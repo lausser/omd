@@ -128,6 +128,7 @@ OS_PACKAGES          += php-gd
 OS_PACKAGES          += php-json
 OS_PACKAGES          += php-mbstring
 OS_PACKAGES          += php-pdo
+OS_PACKAGES          += podman
 OS_PACKAGES          += procps-ng
 OS_PACKAGES          += python3
 OS_PACKAGES          += python36-cryptography
