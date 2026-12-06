@@ -505,6 +505,20 @@ def find_free_subid_range(count):
         return None
     return candidate
 
+def wait_for_user_manager(uid, active, seconds=15):
+    # user@<uid>.service starts and stops asynchronously. A new site user may
+    # even inherit the uid of a site removed a moment ago, whose manager is
+    # still shutting down.
+    unit = "user@%d.service" % uid
+    for i in range(seconds * 10):
+        is_active = os.system("systemctl is-active --quiet %s" % unit) == 0
+        if is_active == active:
+            return True
+        if active and i % 20 == 19:
+            os.system("systemctl start %s >/dev/null 2>&1" % unit)
+        time.sleep(0.1)
+    return False
+
 def podman_setup_subids(sitename):
     import fcntl
     have_uid = [e for e in subid_entries("/etc/subuid") if e[0] == sitename]
@@ -542,10 +556,14 @@ def podman_setup(sitename, options=None):
             open(os.path.join(dropin, PODMAN_DROPIN_FILE), "w").write(
                 "# written by omd for site %s, removed by omd rm\n[Service]\nDelegate=%s\n" % (sitename, PODMAN_DELEGATE))
             os.system("systemctl daemon-reload >/dev/null 2>&1")
+            # a manager which is already running (leftover of a user with the same
+            # uid) was started without the delegation
+            if os.system("systemctl is-active --quiet user@%d.service" % uid) == 0:
+                os.system("systemctl restart user@%d.service >/dev/null 2>&1" % uid)
             if 0 != os.system("loginctl enable-linger '%s' >/dev/null 2>&1" % sitename):
                 problems.append("linger")
-            # user@.service may already be running without the delegation
-            os.system("systemctl try-restart user@%d.service >/dev/null 2>&1" % uid)
+            if not wait_for_user_manager(uid, active=True):
+                problems.append("user manager did not start")
         else:
             problems.append("cgroup delegation (no systemd): podman limits are not available")
     except Exception as e:
@@ -569,12 +587,16 @@ def podman_teardown(sitename):
     if systemd_running():
         os.system("loginctl disable-linger '%s' >/dev/null 2>&1" % sitename)
         os.system("loginctl terminate-user '%s' >/dev/null 2>&1" % sitename)
+        # logind can forget a user whose manager is still running (a session
+        # closing at the same moment): terminate-user then does nothing
+        os.system("systemctl stop user@%d.service user-runtime-dir@%d.service >/dev/null 2>&1" % (uid, uid))
         # terminate-user returns before the user manager is gone, and
         # callers check for remaining processes right after us
         for _ in range(100):
             if not find_processes_of_user(sitename):
                 break
             time.sleep(0.1)
+        wait_for_user_manager(uid, active=False)
         dropin = PODMAN_DROPIN_DIR % uid
         if os.path.isdir(dropin):
             try:
