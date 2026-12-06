@@ -440,6 +440,155 @@ def userdel(name):
     if group_exists(name):
         groupdel(name)
 
+# ---------------------------------------------------------------------------
+# Rootless podman for site users (check_cep and friends)
+#
+# A site user is a system account (useradd -r). Those get no /etc/subuid and
+# /etc/subgid entries, and systemd does not delegate cgroup controllers to
+# their user manager. Without both, rootless podman cannot pull images with
+# more than one uid and cannot apply --cpus/--memory/--cgroup-parent. So the
+# root part of "omd create" does it here, once, for every new site user.
+# Nothing in here may make create/mv/cp/restore fail: podman is an optional
+# feature, a warning is enough.
+
+PODMAN_SUBID_COUNT = 65536
+PODMAN_DELEGATE = "cpu memory pids io cpuset"
+PODMAN_DROPIN_DIR = "/etc/systemd/system/user@%d.service.d"
+PODMAN_DROPIN_FILE = "omd-podman.conf"
+PODMAN_STORAGE_REL = ".local/share/containers"
+
+def podman_installed():
+    return shutil.which("podman") is not None
+
+def systemd_running():
+    return os.path.isdir("/run/systemd/system") and shutil.which("loginctl") is not None
+
+def login_defs_int(key, default):
+    try:
+        for line in open("/etc/login.defs"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == key:
+                return int(parts[1], 0)
+    except Exception:
+        pass
+    return default
+
+def subid_entries(path):
+    # -> list of (name, start, count)
+    entries = []
+    try:
+        for line in open(path):
+            parts = line.strip().split(":")
+            if len(parts) == 3:
+                try:
+                    entries.append((parts[0], int(parts[1]), int(parts[2])))
+                except ValueError:
+                    pass
+    except IOError:
+        pass
+    return entries
+
+def find_free_subid_range(count):
+    # First gap of 'count' ids which is free in /etc/subuid AND /etc/subgid,
+    # so one range can serve both and ranges of different users never overlap.
+    low  = login_defs_int("SUB_UID_MIN", 100000)
+    high = login_defs_int("SUB_UID_MAX", 600100000)
+    used = sorted((start, start + cnt) for path in ("/etc/subuid", "/etc/subgid")
+                                       for (_n, start, cnt) in subid_entries(path))
+    candidate = low
+    for start, end in used:
+        if start >= candidate + count:
+            break
+        if end > candidate:
+            candidate = end
+    if candidate + count > high:
+        return None
+    return candidate
+
+def podman_setup_subids(sitename):
+    import fcntl
+    have_uid = [e for e in subid_entries("/etc/subuid") if e[0] == sitename]
+    have_gid = [e for e in subid_entries("/etc/subgid") if e[0] == sitename]
+    if have_uid and have_gid:
+        return True
+    # serialize parallel "omd create" calls: search and usermod must be atomic
+    lock = open("/run/omd-subid.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        start = find_free_subid_range(PODMAN_SUBID_COUNT)
+        if start is None:
+            sys.stderr.write("Warning: no free subuid range left (see SUB_UID_MAX in /etc/login.defs)\n")
+            return False
+        end = start + PODMAN_SUBID_COUNT - 1
+        return 0 == os.system("usermod --add-subuids %d-%d --add-subgids %d-%d '%s' >/dev/null" %
+                              (start, end, start, end, sitename))
+    finally:
+        lock.close()
+
+def podman_setup(sitename, options=None):
+    if getattr(options, "no_podman", 0) or not podman_installed():
+        return
+    sys.stdout.write("Preparing rootless podman for site user %s..." % sitename)
+    sys.stdout.flush()
+    problems = []
+    try:
+        if not podman_setup_subids(sitename):
+            problems.append("subuid/subgid range")
+        if systemd_running():
+            uid = user_id(sitename)
+            dropin = PODMAN_DROPIN_DIR % uid
+            if not os.path.isdir(dropin):
+                os.makedirs(dropin)
+            open(os.path.join(dropin, PODMAN_DROPIN_FILE), "w").write(
+                "# written by omd for site %s, removed by omd rm\n[Service]\nDelegate=%s\n" % (sitename, PODMAN_DELEGATE))
+            os.system("systemctl daemon-reload >/dev/null 2>&1")
+            if 0 != os.system("loginctl enable-linger '%s' >/dev/null 2>&1" % sitename):
+                problems.append("linger")
+            # user@.service may already be running without the delegation
+            os.system("systemctl try-restart user@%d.service >/dev/null 2>&1" % uid)
+        else:
+            problems.append("cgroup delegation (no systemd): podman limits are not available")
+    except Exception as e:
+        problems.append(str(e))
+    if problems:
+        sys.stdout.write(" incomplete: %s\n" % ", ".join(problems))
+    else:
+        ok()
+
+def podman_stop_processes(sitename):
+    # The pause process of rootless podman (catatonit) outlives "omd stop"
+    # and would make omd rm/mv believe somebody is still logged in.
+    os.system("pkill -u '%s' -x catatonit >/dev/null 2>&1" % sitename)
+
+def podman_teardown(sitename):
+    # undo podman_setup, before the site user is deleted
+    if not user_exists(sitename):
+        return
+    uid = user_id(sitename)
+    podman_stop_processes(sitename)
+    if systemd_running():
+        os.system("loginctl disable-linger '%s' >/dev/null 2>&1" % sitename)
+        os.system("loginctl terminate-user '%s' >/dev/null 2>&1" % sitename)
+        # terminate-user returns before the user manager is gone, and
+        # callers check for remaining processes right after us
+        for _ in range(100):
+            if not find_processes_of_user(sitename):
+                break
+            time.sleep(0.1)
+        dropin = PODMAN_DROPIN_DIR % uid
+        if os.path.isdir(dropin):
+            try:
+                os.unlink(os.path.join(dropin, PODMAN_DROPIN_FILE))
+                os.rmdir(dropin)
+            except OSError:
+                pass
+            os.system("systemctl daemon-reload >/dev/null 2>&1")
+
+def podman_purge_storage(sitedir):
+    # Container storage belongs to subuid-mapped owners. It is a cache that
+    # can be pulled again, and neither chown nor a copy can handle it.
+    shutil.rmtree(os.path.join(sitedir, PODMAN_STORAGE_REL), ignore_errors=True)
+
 def user_by_id(id):
     try:
         return pwd.getpwuid(id)
@@ -799,6 +948,9 @@ def create_skeleton_file(skelbase, userbase, relpath, replacements):
 
 
 def chown_tree_fd(dirpath, user, uid, gid):
+    # rootless podman storage is owned by subuid-mapped ids, chown would destroy it
+    if dirpath.endswith("/" + PODMAN_STORAGE_REL):
+        return
     try:
         dir_fd = os.open(dirpath, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
     except Exception as e:
@@ -3116,6 +3268,7 @@ def main_create(args, options={}):
     gid = options.gid
     if not reuse:
         useradd(g_sitename, uid, gid)
+        podman_setup(g_sitename, options)
 
     if reuse:
         fstab_verify(g_sitename)
@@ -3310,6 +3463,11 @@ def main_rm(args, options={}):
     reuse = options.reuse
     kill = options.kill
 
+    if reuse:
+        podman_stop_processes(g_sitename)
+    else:
+        podman_teardown(g_sitename)
+
     if user_logged_in(g_sitename):
         if not kill:
             bail_out(tty_error + ": User '%s' still logged in or running processes." % g_sitename)
@@ -3494,7 +3652,8 @@ def set_conflict_option(options):
 
 
 def get_exclude_patterns(options):
-    excludes = []
+    # never copy/backup rootless podman storage: foreign uids, GBs, re-pullable
+    excludes = [PODMAN_STORAGE_REL]
     if options.no_rrds or options.no_past:
         excludes.append("var/pnp4nagios/perfdata/*")
         excludes.append("var/pnp4nagios/spool/*")
@@ -3563,6 +3722,9 @@ def main_mv_or_cp(what, args, options={}):
             bail_out(tty_error + ": Cannot %s site '%s' while it is running." % (action, old))
 
     if what == "mv":
+        if not reuse:
+            # linger keeps a systemd user manager of the old user alive
+            podman_teardown(old)
         pids = find_processes_of_user(old)
         if pids:
             bail_out(tty_error + ": Cannot %s site '%s' while there are processes owned by %s.\n"
@@ -3581,8 +3743,11 @@ def main_mv_or_cp(what, args, options={}):
     gid = options.gid
     if not reuse:
         useradd(new, uid, gid) # None for uid/gid means: let Linux decide
+        podman_setup(new, options)
 
     if what == "mv" and not reuse:
+        # container storage is owned by the subuid range of the old user
+        podman_purge_storage(site_dir(old))
         # Rename base directory and apache config
         os.rename(site_dir(old), site_dir(new))
         delete_apache_hook(old)
@@ -4583,6 +4748,7 @@ def main_restore(args, options={}):
         uid = options.uid
         gid = options.gid
         useradd(g_sitename, uid, gid) # None for uid/gid means: let Linux decide
+        podman_setup(g_sitename, options)
     else:
         sys.stdout.write("Deleting existing site data...")
         # remove site folder (when doing this as user, skip only on errors below the sitefolder itself)
@@ -5025,6 +5191,7 @@ commands = [
         ( "--no-autostart",  "-A",   { "help":"set AUTOSTART to off (useful for test sites)", "action":"count", "default":0 }),
         ( "--apache-reload",  None,  { "help":"Issue a reload of the system apache instead of a restart", "action":"count", "default":0 }),
         ( "--no-tmpfs",       None,  { "help":"set TMPFS to off", "action":"count", "default":0 }),
+        ( "--no-podman",      None,  { "help":"do not prepare rootless podman (subuid range, linger, cgroup delegation) for the site user", "action":"count", "default":0 }),
         ( "--tmpfs-size",    "-t",   { "help":"specify the maximum size of the tmpfs (defaults to 50%% of RAM), examples: 500M, 20G, 60%%"} ),
     ],
     confirm_text =
