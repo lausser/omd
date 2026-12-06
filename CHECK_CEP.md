@@ -39,7 +39,7 @@ not implemented in `check_cep` yet.
 |----|-------------|---------------|
 | R1 | podman | `OS_PACKAGES` (done in this branch). SLES 15 needs the Containers Module on the server: document it. |
 | R2 | rootless helpers: fuse-overlayfs, slirp4netns or passt, catatonit, uidmap | SUSE: pulled in as Requires (fuse-overlayfs, slirp4netns, catatonit). Debian 12 and Ubuntu 24.04 only *Recommend* them: add to `OS_PACKAGES`. |
-| R3 | plugin runs on the system python3 | SLES 15 has 3.6, the plugin imports `dataclasses`. A check_cep patch removing it is under way. Re-test. |
+| R3 | plugin runs on the system python3 | SLES 15 has 3.6. check_cep 0.29.1 no longer imports `dataclasses`; `t/47-check_cep.t` ran it with the 3.6.15 system python on SLES 15.7 (with host preparation, see below). |
 | R4 | python yaml (optional), boto3 (only S3 mode) | verify they are in OMD's python-modules |
 | R5 | plugin and Thruk report viewer shipped in the OMD version | what `setup-omd-site.sh` copies into `local/` goes into the package |
 | R6 | a usable image without building | default `--image ghcr.io/lausser/check_cep:<plugin version>`, not `localhost/check_cep:latest` |
@@ -99,3 +99,15 @@ user, and headed/authoring mode.
 - `omd stop`/`rm`: a `catatonit` pause process of the site user stays after a
   check. `omd` kills site processes, but this was not tried.
 - Reboot, `--browser lightpanda`, S3 mode, the `ai` image.
+
+## Test
+
+`t/47-check_cep.t` creates a site with cookie authentication, runs check_cep as the
+site user and expects the Thruk login page to show `OMD <installed version>`;
+then it runs again with a wrong version and expects CRITICAL. Variables:
+`CHECK_CEP_PLUGIN` (path of the plugin; the test is skipped without one),
+`CHECK_CEP_IMAGE` (default `ghcr.io/lausser/check_cep:<plugin version>`),
+`CHECK_CEP_PREPARE=1` (as root: subuid range, linger and cgroup delegation for the
+site user, removed again at the end; for throw-away machines only). Passed on
+SLES 15.7 with 0.29.1 and `CHECK_CEP_PREPARE=1`; without it, 0.29.1 needs a host
+that is already prepared (the plugin changes C1/C2 are not released yet).
