@@ -111,3 +111,48 @@ then it runs again with a wrong version and expects CRITICAL. Variables:
 site user, removed again at the end; for throw-away machines only). Passed on
 SLES 15.7 with 0.29.1 and `CHECK_CEP_PREPARE=1`; without it, 0.29.1 needs a host
 that is already prepared (the plugin changes C1/C2 are not released yet).
+
+## Appendix: how the subuid/subgid behaviour was checked
+
+OMD creates site users with `groupadd -r` and `useradd -r` (omd.py, `useradd()`),
+and `useradd -r` does not allocate subordinate ids. This script runs the same
+calls in a container of each distribution (argument: `-M` for the RPM based ones,
+as in `USERADD_OPTIONS`) and compares with a regular user:
+
+```sh
+for spec in "docker.io/library/rockylinux:9|-M" "docker.io/library/debian:12|" ...; do
+  podman run --rm -v $PWD/subuid-test.sh:/t.sh:ro,Z "${spec%|*}" sh /t.sh "${spec#*|}"
+done
+```
+
+`subuid-test.sh`:
+
+```sh
+[ -e /etc/subuid ] || : > /etc/subuid
+[ -e /etc/subgid ] || : > /etc/subgid
+groupadd -r omd 2>/dev/null
+mkdir -p /omd/sites
+M="$1"
+groupadd -r site1; useradd $M -r -d /omd/sites/site1 -c 'OMD site site1' -g site1 -G omd site1 -s /bin/bash >/dev/null 2>&1
+echo "omd-style: id=$(id -u site1) subuid=[$(grep ^site1: /etc/subuid)] subgid=[$(grep ^site1: /etc/subgid)]"
+useradd -m plain >/dev/null 2>&1; echo "regular:   subuid=[$(grep ^plain: /etc/subuid)]"
+echo "login.defs: $(cat /etc/login.defs /usr/etc/login.defs 2>/dev/null | grep -E '^SUB_UID|^SYS_UID_MAX' | tr -s ' \t' ' ' | tr '\n' ' ')"
+useradd --help 2>&1 | grep -iE 'subids|add-subids' | sed 's/^ */help: /'
+# rename and delete behaviour
+usermod --add-subuids 500000-565535 --add-subgids 500000-565535 site1 && echo "after usermod: [$(grep ^site1: /etc/subuid)]"
+userdel site1 >/dev/null 2>&1; echo "after userdel: [$(grep ^site1: /etc/subuid)]"
+```
+
+Result: in all ten images (Rocky 8-10, Debian 12/13, Ubuntu 22.04/24.04/26.04,
+Leap 15.6/16.0) the site user has no entry in `/etc/subuid` or `/etc/subgid`, the
+regular user has; `usermod --add-subuids/--add-subgids` works everywhere and
+`userdel` removes the entries again. `useradd -F` (`--add-subids-for-system`) is not
+listed in the help of Rocky 8, Rocky 9 and Ubuntu 22.04.
+
+Runtime behaviour of a site user without ranges (SLES 15.7, podman 4.9.5):
+`podman info` works and maps a single uid; pulling `alpine`, `nginx` or the
+check_cep image fails with `potentially insufficient UIDs or GIDs available in user
+namespace`; with `ignore_chown_errors=true` the pull works, and the container
+starts with `--user 0:0` but not with the image's `USER pwuser` (`cannot setgid to
+unmapped gid 1001`) and not with `--userns=keep-id` (`no mapping found for uid 0`).
+
