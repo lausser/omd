@@ -19,9 +19,9 @@ BEGIN {
 # Environment:
 #   CHECK_CEP_PLUGIN   path of the plugin. Default: look in the usual plugin directories of OMD.
 #   CHECK_CEP_IMAGE    container image. Default: ghcr.io/lausser/check_cep:<plugin version>
-#   CHECK_CEP_PREPARE  set to 1 to let this test prepare the host as root (subuid/subgid range for
-#                      the site user, linger, cgroup delegation). Only for throw-away test
-#                      machines. Without it the host is used as it is.
+#
+# The host is NOT prepared by this test: omd create has to give the site user subuid/subgid
+# ranges, linger and cgroup delegation by itself.
 
 plan( skip_all => 'Root permissions required' ) unless $> == 0;
 plan( skip_all => 'podman is not installed' )   unless -x '/usr/bin/podman';
@@ -50,14 +50,30 @@ my $service = "Thruk_Version";
 TestUtils::test_command({ cmd => $omd_bin." config $site set THRUK_COOKIE_AUTH on" });
 TestUtils::test_command({ cmd => $omd_bin." config $site set DEFAULT_GUI thruk" });
 
-# The container cannot reach 127.0.0.1 of the host. Let the apache of the site listen on the
-# external address and talk to it directly (the apache of the system may redirect to https).
-my $ip = TestUtils::get_external_ip();
-TestUtils::test_command({ cmd => $omd_bin." config $site set APACHE_TCP_ADDR $ip" });
+# The container cannot reach 127.0.0.1 of the host. With pasta (podman >= 5) the site user gets a
+# fixed address which is mapped to the host's loopback (containers.conf of the site user). With
+# slirp4netns (older podman) the apache of the site listens on the external address instead.
+my $netcmd = `/usr/bin/podman info --format '{{.Host.RootlessNetworkCmd}}' 2>/dev/null` // '';
+chomp($netcmd);
+my $addr = '127.0.0.1';
+my $conf = "$root/.config/containers";
+if($netcmd eq 'pasta') {
+    $addr = '10.255.255.1';
+    TestUtils::test_command({ cmd => "/bin/mkdir -p $conf" });
+    open(my $fh, '>', "$conf/containers.conf") or die("cannot write $conf/containers.conf: $!");
+    print $fh qq|[network]\npasta_options = ["--map-host-loopback", "$addr"]\n|;
+    close($fh);
+    TestUtils::test_command({ cmd => "/bin/chown -R $site: $root/.config" });
+} else {
+    $addr = TestUtils::get_external_ip();
+    TestUtils::test_command({ cmd => $omd_bin." config $site set APACHE_TCP_ADDR $addr" });
+}
 my $port = { cmd => $omd_bin." config $site show APACHE_TCP_PORT", like => '/^\d+$/' };
 TestUtils::test_command($port);
 chomp($port->{'stdout'});
-my $url = "http://$ip:".$port->{'stdout'}."/$site/thruk/cgi-bin/login.cgi";
+my $url = "http://$addr:".$port->{'stdout'}."/$site/thruk/cgi-bin/login.cgi";
+# the test itself runs curl on the host
+my $host_url = "http://".($netcmd eq 'pasta' ? '127.0.0.1' : $addr).":".$port->{'stdout'}."/$site/thruk/cgi-bin/login.cgi";
 
 TestUtils::test_command({ cmd => $omd_bin." start $site" }) or TestUtils::bail_out("No need to test check_cep without proper startup");
 TestUtils::wait_for_file("$root/tmp/run/live") or TestUtils::bail_out("No need to test check_cep without livestatus connection");
@@ -76,30 +92,7 @@ diag("the page is expected to show: OMD $shown");
 
 # without a session the login form is delivered (with status 401). Fetch the html only, the
 # apache of the site does not hand out the static files to other addresses than 127.0.0.1.
-TestUtils::test_command({ cmd => "/usr/bin/curl -s $url", like => '/OMD\s+'.quotemeta($shown).'/' });
-
-##################################################
-# host preparation, see CHECK_CEP_PREPARE
-if($ENV{'CHECK_CEP_PREPARE'}) {
-    my $uid = (getpwnam($site))[2];
-    # first free range behind all ranges which are already given out
-    my $start = 100000;
-    for my $file (qw|/etc/subuid /etc/subgid|) {
-        open(my $fh, '<', $file) or next;
-        while(<$fh>) {
-            my($u, $s, $c) = split(/:/mx);
-            $start = $s + $c if(defined $c && $s + $c > $start);
-        }
-        close($fh);
-    }
-    my $end = $start + 65535;
-    TestUtils::test_command({ cmd => "/usr/sbin/usermod --add-subuids $start-$end --add-subgids $start-$end $site" });
-    TestUtils::test_command({ cmd => "/usr/bin/loginctl enable-linger $site" });
-    TestUtils::test_command({ cmd => "/bin/mkdir -p /etc/systemd/system/user\@.service.d" });
-    TestUtils::test_command({ cmd => "/bin/sh -c \"printf '[Service]\\nDelegate=cpu memory pids\\n' > /etc/systemd/system/user\@.service.d/omd-check_cep.conf\"" });
-    TestUtils::test_command({ cmd => "/usr/bin/systemctl daemon-reload" });
-    TestUtils::test_command({ cmd => "/usr/bin/systemctl restart user\@$uid.service", sleep => 3 });
-}
+TestUtils::test_command({ cmd => "/usr/bin/curl -s $host_url", like => '/OMD\s+'.quotemeta($shown).'/' });
 
 ##################################################
 # plugin, test files and image
@@ -134,12 +127,5 @@ TestUtils::test_command({
     errlike => '/.*/',
 });
 
-##################################################
-# undo the host preparation before the site user disappears
-if($ENV{'CHECK_CEP_PREPARE'}) {
-    TestUtils::test_command({ cmd => "/usr/bin/loginctl disable-linger $site" });
-    TestUtils::test_command({ cmd => "/bin/rm -f /etc/systemd/system/user\@.service.d/omd-check_cep.conf" });
-    TestUtils::test_command({ cmd => "/usr/bin/systemctl daemon-reload" });
-}
 TestUtils::remove_test_site($site);
 done_testing();
