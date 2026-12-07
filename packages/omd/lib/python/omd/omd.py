@@ -657,6 +657,23 @@ def podman_setup(sitename, options=None):
     else:
         ok()
 
+def podman_home_acl(sitename):
+    # The home of a site is 750. With --userns=keep-id (headed, vnc, authoring)
+    # the container runtime opens the overlay mount below ~/.local/share/containers
+    # as the first id of the subuid range, and fails with "OCI permission denied".
+    # One traverse-only entry for exactly that id fixes it, without opening the
+    # home to anybody else. A stale entry (the range of a moved site) must not
+    # survive: that range will be given to another site some day.
+    r = subid_range_of(sitename)
+    if r is None or not os.path.isdir(site_dir(sitename)):
+        return
+    if shutil.which("setfacl") is None:
+        sys.stderr.write("Warning: setfacl not found, podman --userns=keep-id will not work for site %s\n" % sitename)
+        return
+    os.system("setfacl -b '%s' >/dev/null 2>&1" % site_dir(sitename))
+    if 0 != os.system("setfacl -m u:%d:x '%s' >/dev/null 2>&1" % (r[0], site_dir(sitename))):
+        sys.stderr.write("Warning: cannot set an ACL on %s (filesystem without ACL support?), podman --userns=keep-id will not work\n" % site_dir(sitename))
+
 def podman_stop_processes(sitename):
     # The pause process of rootless podman (catatonit) outlives "omd stop"
     # and would make omd rm/mv believe somebody is still logged in.
@@ -3387,6 +3404,7 @@ def main_create(args, options={}):
     else:
         create_site_dir(g_sitename)
         add_to_fstab(g_sitename, tmpfs_size = options.tmpfs_size)
+    podman_home_acl(g_sitename)
 
     config_settings = {}
     if options.no_autostart:
@@ -3880,6 +3898,7 @@ def main_mv_or_cp(what, args, options={}):
 
     # give new user all files
     chown_tree(site_dir(new), new)
+    podman_home_acl(new)
 
     # Change config files from old to new site (see rename_site())
     patch_skeleton_files(g_sitename, new)
@@ -4902,6 +4921,7 @@ def main_restore(args, options={}):
     # give new user all files
     if am_root():
         chown_tree(g_sitedir, g_sitename)
+        podman_home_acl(g_sitename)
 
     load_site_conf(skipMissing=True)
     create_config_environment()
