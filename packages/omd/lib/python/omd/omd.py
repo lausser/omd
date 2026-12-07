@@ -393,9 +393,11 @@ def ask_user_choices(title, message, choices):
 
 def find_processes_of_user(username):
     try:
-        return os.popen("pgrep -u '%s'" % username).read().split()
+        pids = os.popen("pgrep -u '%s'" % username).read().split()
     except Exception:
-        return []
+        pids = []
+    # container processes run with ids of the subuid range of the user
+    return pids + [str(p) for p in mapped_processes(username)]
 
 def groupdel(groupname):
     os.system("groupdel " + groupname + " >/dev/null 2>&1")
@@ -519,6 +521,88 @@ def wait_for_user_manager(uid, active, seconds=15):
         time.sleep(0.1)
     return False
 
+def subid_range_of(name):
+    # (first id, count) of the subuid range of a user, or None
+    for (n, start, count) in subid_entries("/etc/subuid"):
+        if n == name:
+            return (start, count)
+    return None
+
+def pids_with_uid_in_range(start, count):
+    # Processes inside a rootless container show up with ids of the subuid
+    # range of the site (ps -ef prints the number, not a name). The site user
+    # name does not match them, so they have to be found by id.
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            for line in open("/proc/%s/status" % entry):
+                if line.startswith("Uid:"):
+                    if any(start <= int(u) < start + count for u in line.split()[1:]):
+                        pids.append(int(entry))
+                    break
+        except (IOError, OSError, ValueError):
+            pass  # process is gone
+    return pids
+
+def mapped_processes(name):
+    r = subid_range_of(name)
+    if r is None:
+        return []
+    return pids_with_uid_in_range(r[0], r[1])
+
+def terminate_pids(pids, grace=10):
+    # SIGTERM, wait, then SIGKILL. Returns the pids which survived.
+    import signal
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 10)):
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        for _ in range(wait * 10):
+            pids = [p for p in pids if os.path.exists("/proc/%d" % p)]
+            if not pids:
+                return []
+            time.sleep(0.1)
+    return [p for p in pids if os.path.exists("/proc/%d" % p)]
+
+def podman_kill_mapped_processes(name, grace=10):
+    # as root: kill what is left of the containers of a site
+    pids = mapped_processes(name)
+    if pids:
+        if opt_verbose:
+            sys.stdout.write("Killing container processes %s...\n" % ", ".join(map(str, pids)))
+        left = terminate_pids(pids, grace)
+        if left:
+            sys.stderr.write("Warning: container processes of %s survived: %s\n" % (name, ", ".join(map(str, left))))
+
+def podman_kill_containers(sitename):
+    # As site user (omd stop): a test like check_cep may run a browser in a
+    # container for minutes and does not die with naemon, because conmon
+    # detaches it. Stop it properly first, then kill what remains.
+    if not podman_installed() or not os.path.isdir(os.path.join(site_dir(sitename), PODMAN_STORAGE_REL)):
+        return
+    def run(cmd, timeout):
+        try:
+            p = subprocess.Popen(cmd, stdin=open(os.devnull), stdout=open(os.devnull, "w"), stderr=open(os.devnull, "w"))
+            p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        except OSError:
+            pass
+    # SIGTERM, then SIGKILL after 5 seconds, for all containers of this user
+    run(["podman", "rm", "-f", "-t", "5", "-a"], 60)
+    r = subid_range_of(sitename)
+    if r is not None:
+        left = pids_with_uid_in_range(r[0], r[1])
+        if left:
+            # we cannot signal foreign ids from outside, but podman unshare
+            # enters the user namespace in which those ids are ours
+            run(["podman", "unshare", "kill", "-KILL"] + [str(p) for p in left], 30)
+    run(["pkill", "-u", str(os.getuid()), "-x", "catatonit"], 10)
+
 def podman_setup_subids(sitename):
     import fcntl
     have_uid = [e for e in subid_entries("/etc/subuid") if e[0] == sitename]
@@ -577,6 +661,9 @@ def podman_stop_processes(sitename):
     # The pause process of rootless podman (catatonit) outlives "omd stop"
     # and would make omd rm/mv believe somebody is still logged in.
     os.system("pkill -u '%s' -x catatonit >/dev/null 2>&1" % sitename)
+    # containers which outlived omd stop (long browser tests): the site is
+    # going away, so there is nothing to wait for
+    podman_kill_mapped_processes(sitename)
 
 def podman_teardown(sitename):
     # undo podman_setup, before the site user is deleted
@@ -666,7 +753,7 @@ def group_id(name):
 
 def user_logged_in(name):
     # Check, if processes of named user are existing
-    return os.system("ps --no-headers --user '%s' >/dev/null 2>&1" % name) == 0
+    return os.system("ps --no-headers --user '%s' >/dev/null 2>&1" % name) == 0 or bool(mapped_processes(name))
 
 def user_verify(name, allow_populated=False):
 
@@ -2125,6 +2212,9 @@ def call_init_scripts(sitename, command, daemon = None):
                 continue
             if not call_init_script("%s/%s" % (rc_dir, script), command):
                 ok = False
+
+        if command == "stop":
+            podman_kill_containers(sitename)
 
     if ok:
          return 0
@@ -4954,6 +5044,11 @@ def site_user_processes(site, exclude_current_and_parents):
             continue
 
         pids.append(pid)
+
+    # processes of containers (mapped ids) do not belong to the site user name
+    for pid in mapped_processes(site):
+        if pid not in exclude and pid not in pids:
+            pids.append(pid)
     return pids
 
 
